@@ -3,12 +3,14 @@ Lab 12 - Data Pipeline Automation
 =================================
 The Practice 10 script, split into tasks and run by Airflow on a schedule.
 
-    check_source_files >> extract_load >> dbt_run >> dbt_test >> report
+    check_source_files >> extract_load >> dbt_build_staging >> dbt_build_marts
+        >> report >> export_monthly_revenue
 
   E + L : scripts/extract_load.py   (CSV  -> DuckDB raw.*)
-  T     : dbt run                   (raw  -> staging.* -> dw.* star schema)
-  QC    : dbt test                  (replaces the hand-written qc = {...} checks)
+  T + QC: dbt build                 (build each model and run its tests right away;
+                                     staging first, so bad rows never reach dw.*)
   Report: print the monthly revenue table into the task log
+  Export: write dw.mart_monthly_revenue to data/export/monthly_revenue.csv
 """
 from __future__ import annotations
 
@@ -64,21 +66,26 @@ def retail_pipeline():
         print(f"Loading {len(files)} files")
         return run_extract_load(RAW_DIR, DB_PATH)   # row counts -> XCom
 
-    dbt_run = BashOperator(
-        task_id="dbt_run",
-        bash_command="dbt run --profiles-dir . --no-use-colors",
-        cwd=str(DBT_DIR),
-        env={"DUCKDB_PATH": str(DB_PATH)},
-        append_env=True,
-    )
-
-    dbt_test = BashOperator(
-        task_id="dbt_test",
-        bash_command="dbt test --profiles-dir . --no-use-colors",
+    # dbt build = run each model AND its tests, in dependency order.
+    # Step 1 builds + tests staging only. If a staging test fails (e.g. an orphan
+    # customer_id), this task fails and dbt_build_marts never runs, so dw.* keeps
+    # the last good data instead of receiving the bad rows.
+    dbt_build_staging = BashOperator(
+        task_id="dbt_build_staging",
+        bash_command="dbt build --select staging --profiles-dir . --no-use-colors",
         cwd=str(DBT_DIR),
         env={"DUCKDB_PATH": str(DB_PATH)},
         append_env=True,
         retries=0,                         # a failed data test will not fix itself
+    )
+
+    dbt_build_marts = BashOperator(
+        task_id="dbt_build_marts",
+        bash_command="dbt build --select marts --profiles-dir . --no-use-colors",
+        cwd=str(DBT_DIR),
+        env={"DUCKDB_PATH": str(DB_PATH)},
+        append_env=True,
+        retries=0,
     )
 
     @task
@@ -96,8 +103,24 @@ def retail_pipeline():
         finally:
             con.close()
 
+    @task
+    def export_monthly_revenue() -> str:
+        """Exercise 6: save the BI table as a CSV file for people without DuckDB."""
+        import duckdb
+
+        out = LAB_HOME / "data" / "export" / "monthly_revenue.csv"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        con = duckdb.connect(str(DB_PATH), read_only=True)
+        try:
+            con.execute(f"COPY dw.mart_monthly_revenue TO '{out.as_posix()}' (HEADER, DELIMITER ',')")
+            rows = con.execute("SELECT count(*) FROM dw.mart_monthly_revenue").fetchone()[0]
+        finally:
+            con.close()
+        print(f"Wrote {rows} rows to {out}")
+        return str(out)                    # file path -> XCom
+
     loaded = extract_load(check_source_files())
-    loaded >> dbt_run >> dbt_test >> report()
+    loaded >> dbt_build_staging >> dbt_build_marts >> report() >> export_monthly_revenue()
 
 
 retail_pipeline()
