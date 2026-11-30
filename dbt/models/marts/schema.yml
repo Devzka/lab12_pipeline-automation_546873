@@ -13,7 +13,7 @@ models:
         tests: [unique, not_null]
       - name: category
         tests:
-          - accepted_values:          # Exercise 5: only these 3 categories are allowed
+          - accepted_values:
               arguments:
                 values: ['Electronics', 'Furniture', 'Accessories']
 
